@@ -56,6 +56,7 @@ RAW = "https://huggingface.co/datasets/{repo}/resolve/main/{path}"
 LEGACY_ROOT = "books/gutendex"
 ROOT_FILES = {"ledger.json", "catalog.parquet"}
 LFS_SUFFIXES = (".jpg", ".jpeg", ".png", ".parquet", ".gz")
+LFS_SIZE_THRESHOLD = 10 * 1024 * 1024  # HF Hub auto-stores >=10 MiB files in LFS/Xet
 
 MAX_TEXT_BYTES = 8 * 1024 * 1024
 MAX_COVER_BYTES = 2 * 1024 * 1024
@@ -1192,10 +1193,10 @@ def git_blob_sha1(data: bytes) -> str:
 
 
 def expectations(files: dict[str, bytes]) -> dict[str, tuple[str, str, int]]:
-    """.txt/.json are plain git blobs here; .jpg/.parquet are LFS (see .gitattributes)."""
+    """.txt/.json are plain git blobs under 10 MiB; >=10 MiB or .jpg/.parquet/.gz are LFS."""
     out = {}
     for path, data in files.items():
-        if path.lower().endswith(LFS_SUFFIXES):
+        if path.lower().endswith(LFS_SUFFIXES) or len(data) >= LFS_SIZE_THRESHOLD:
             out[path] = ("lfs", hashlib.sha256(data).hexdigest(), len(data))
         else:
             out[path] = ("blob", git_blob_sha1(data), len(data))
@@ -1219,10 +1220,15 @@ def remote_check(api, expected: dict[str, tuple[str, str, int]]) -> tuple[int, l
             if entry is None:
                 bad.append(f"{path}: missing")
                 continue
-            if mode == "lfs":
-                lfs = getattr(entry, "lfs", None)
+            lfs = getattr(entry, "lfs", None)
+            if mode == "lfs" or lfs is not None:
                 actual = (getattr(lfs, "sha256", "") or "").lower()
-                actual_size = int(getattr(lfs, "size", 0) or 0)
+                actual_size = int(getattr(lfs, "size", 0) or getattr(entry, "size", 0) or 0)
+                if mode != "lfs":
+                    # Remote stored a file expected as a plain git blob in LFS/Xet
+                    # (e.g. legacy checkpoint entry or dynamic HF LFS rule): verify CDN bytes.
+                    refetch.append(path)
+                    continue
                 if not actual:
                     refetch.append(path)   # Xet-backed: no LFS oid, compare the bytes
                     continue
@@ -1235,8 +1241,12 @@ def remote_check(api, expected: dict[str, tuple[str, str, int]]) -> tuple[int, l
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(lambda p: (p, cdn_bytes(p)), refetch))
         for path, data in results:
-            _mode, digest, _size = expected[path]
-            if data is None or hashlib.sha256(data).hexdigest() != digest:
+            mode, digest, size = expected[path]
+            if data is None:
+                bad.append(f"{path}: CDN bytes differ or are unreadable")
+                continue
+            computed = hashlib.sha256(data).hexdigest() if mode == "lfs" else git_blob_sha1(data)
+            if computed != digest or len(data) != size:
                 bad.append(f"{path}: CDN bytes differ or are unreadable")
     return len(paths) - len(bad), bad
 
@@ -1269,8 +1279,9 @@ def shelf_check(api, paths: list[str]) -> tuple[int, list[str], dict[str, int]]:
         if data is None:
             bad.append(f"{path}: unreadable over the CDN ({detail})")
             continue
-        if path.lower().endswith(LFS_SUFFIXES):
-            digest = (getattr(getattr(entry, "lfs", None), "sha256", "") or "").lower()
+        lfs = getattr(entry, "lfs", None)
+        if lfs is not None or path.lower().endswith(LFS_SUFFIXES):
+            digest = (getattr(lfs, "sha256", "") or "").lower()
             if digest:
                 if hashlib.sha256(data).hexdigest() != digest:
                     bad.append(f"{path}: CDN bytes differ from the recorded LFS oid")
@@ -2391,6 +2402,44 @@ def selftest() -> int:
         check("an intentional quota park exits green", parked_code == 0, f"code={parked_code}")
         check("a refusal whose marker failed stays red", unmarked_code == 1,
               f"code={unmarked_code}")
+
+        # A >10 MiB .json (like ledger.json) is auto-promoted to LFS by HF Hub; verify both
+        # expectations() classification and dynamic entry.lfs detection in remote_check().
+        big_json = b"{" + b" " * (LFS_SIZE_THRESHOLD + 64) + b"}"
+        big_exp = expectations({"ledger.json": big_json})
+        check(">10 MiB .json is expected as LFS with sha256",
+              big_exp["ledger.json"][0] == "lfs"
+              and big_exp["ledger.json"][1] == hashlib.sha256(big_json).hexdigest()
+              and big_exp["ledger.json"][2] == len(big_json),
+              f"exp={big_exp['ledger.json']}")
+
+        class _BigLfsInfo:
+            def __init__(self, path, data):
+                self.path = path
+                self.size = len(data)
+                self.blob_id = git_blob_sha1(b"version https://git-lfs.github.com/spec/v1\n")
+                self.lfs = type("_Lfs", (), {
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "size": len(data),
+                })()
+
+        class _BigLfsApi:
+            def get_paths_info(self, repo, paths, **kw):
+                return [_BigLfsInfo("ledger.json", big_json)] if "ledger.json" in paths else []
+
+        ok_lfs, bad_lfs = remote_check(_BigLfsApi(), big_exp)
+        check(">10 MiB .json LFS entry passes remote_check without false mismatch",
+              ok_lfs == 1 and bad_lfs == [], f"ok={ok_lfs} bad={bad_lfs}")
+
+        real_cdn_bytes = cdn_bytes
+        globals()["cdn_bytes"] = lambda p: big_json if p == "ledger.json" else None
+        try:
+            legacy_exp = {"ledger.json": ("blob", git_blob_sha1(big_json), len(big_json))}
+            ok_dyn, bad_dyn = remote_check(_BigLfsApi(), legacy_exp)
+        finally:
+            globals()["cdn_bytes"] = real_cdn_bytes
+        check("legacy blob expectation promoted to LFS verifies dynamically via CDN bytes",
+              ok_dyn == 1 and bad_dyn == [], f"ok={ok_dyn} bad={bad_dyn}")
     finally:
         time.time, time.sleep = real_time, real_sleep
         globals()["hf_api"], globals()["read_file"] = real_api, real_read

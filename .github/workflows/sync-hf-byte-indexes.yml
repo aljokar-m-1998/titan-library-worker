@@ -1,0 +1,43 @@
+name: sync Titan-Learn byte-offset indexes
+
+on:
+  schedule:
+    # 04:05 UTC daily — avoids :17 (ingest.yml) and :27 (heartbeat.yml)
+    - cron: "5 4 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Compute and diff byte-offset indexes without committing to Hugging Face"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: sync-hf-byte-indexes
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync-byte-indexes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install huggingface_hub
+        run: |
+          python -m pip install --no-cache-dir --upgrade pip
+          python -m pip install --no-cache-dir "huggingface_hub>=0.25,<2"
+
+      - name: Sync M-hv1/Titan-Learn byte-offset indexes
+        run: |
+          python scripts/sync_hf_byte_indexes.py \
+            ${{ (inputs.dry_run == true || github.event.inputs.dry_run == 'true') && '--dry-run' || '' }}
