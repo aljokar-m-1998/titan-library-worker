@@ -14,6 +14,7 @@ import argparse
 import csv
 import gzip
 import hashlib
+import http.client
 import inspect
 import io
 import json
@@ -149,7 +150,7 @@ def cdn_fetch(path: str, attempts: int = 4) -> tuple[bytes | None, str]:
                 return None, last
             retry = (error.headers or {}).get("Retry-After") or ""
             delay = min(float(retry), 120) if retry.isdigit() else min(2 ** attempt, 30)
-        except (urllib.error.URLError, OSError, TimeoutError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as error:
             last = type(error).__name__
             delay = min(2 ** attempt, 30)
         if attempt < attempts:
@@ -601,7 +602,10 @@ def polite_get(url: str, *, limit: int, interval: float, kind: str) -> dict:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA),
                                         timeout=60) as response:
                 final_url = response.geturl()
-                declared = int(response.headers.get("Content-Length") or 0)
+                try:
+                    declared = int(response.headers.get("Content-Length") or 0)
+                except ValueError:
+                    declared = 0
                 data = response.read(limit + 1)
             if not is_gutenberg_url(final_url):
                 return {"status": "rejected", "error": "redirect outside Project Gutenberg"}
@@ -623,7 +627,7 @@ def polite_get(url: str, *, limit: int, interval: float, kind: str) -> dict:
             retry = (error.headers or {}).get("Retry-After") or ""
             if retry.isdigit():
                 delay = min(max(float(retry), delay), MAX_RETRY_DELAY)
-        except (urllib.error.URLError, OSError, TimeoutError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as error:
             last = f"{type(error).__name__}: {error}"
         if attempt >= MAX_ATTEMPTS:
             log(f"{kind} {url} attempt {attempt}/{MAX_ATTEMPTS}: {last} - giving up")
@@ -792,10 +796,13 @@ def load_catalog(
 ) -> tuple[list[dict], dict]:
     result = polite_get(CATALOG_URL, limit=MAX_CATALOG_BYTES, interval=interval, kind="catalog")
     if result["status"] == "ok":
-        rows, stats = parse_pg_catalog_gz(result["data"])
-        if allow_cache_refresh and api is not None:
-            _maybe_refresh_hf_catalog_cache(api, result["data"])
-        return rows, {"source": "gutenberg_feed", **stats}
+        try:
+            rows, stats = parse_pg_catalog_gz(result["data"])
+            if allow_cache_refresh and api is not None:
+                _maybe_refresh_hf_catalog_cache(api, result["data"])
+            return rows, {"source": "gutenberg_feed", **stats}
+        except Exception as error:
+            log(f"WARN: live pg_catalog parse failed ({type(error).__name__}: {error})")
 
     log(f"WARN: live pg_catalog unavailable ({result}); checking HF cache {CATALOG_CACHE_PATH}")
     cached = read_file(api, CATALOG_CACHE_PATH) if api is not None else cdn_bytes(CATALOG_CACHE_PATH)
@@ -995,10 +1002,15 @@ def build_book(row: dict, *, interval: float) -> dict:
             return {"id": gid, "status": "failed", "error": got["error"]}
     if text is None:
         return {"id": gid, "status": "missing", "error": "no plain-text edition"}
-    try:
-        raw = text["data"].decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raw = text["data"].decode("latin-1")
+    raw = None
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            raw = text["data"].decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if raw is None:
+        return {"id": gid, "status": "failed", "error": "undecodable text payload"}
     notice, body = split_gutenberg(raw)
     body = repair_text(body)
     if not body.strip():
@@ -1048,10 +1060,14 @@ def build_book(row: dict, *, interval: float) -> dict:
     licence_url = (RAW.format(repo=REPO, path=f"{folder}/LICENSE.txt") if notice
                    else GUTENBERG_LICENSE_URL)
     now = stamp()
+    title = row.get("title") or ""
+    author = row.get("author") or ""
+    subjects = row.get("subjects") or []
+    bookshelves = row.get("bookshelves") or []
     book = {
         "id": key, "key": key,
-        "title": row["title"], "title_ar": row["title"], "title_en": row["title"],
-        "author": row["author"],
+        "title": title, "title_ar": title, "title_en": title,
+        "author": author,
         "language": "en", "text_direction": "ltr",
         "voice": "", "cast": [], "rate": "+0%",
         "owner_uid": "library",
@@ -1061,7 +1077,7 @@ def build_book(row: dict, *, interval: float) -> dict:
         "source_url": f"https://www.gutenberg.org/ebooks/{gid}",
         "provider": "Project Gutenberg",
         "cover": cover_url,
-        "subjects": row["subjects"], "bookshelves": row["bookshelves"],
+        "subjects": subjects, "bookshelves": bookshelves,
         "download_count": 0,
         "char_count": chars, "word_count": words,
         "audio_available": False, "published": True,
@@ -1080,8 +1096,8 @@ def build_book(row: dict, *, interval: float) -> dict:
     return {"id": gid, "status": "built", "files": files, "folder": folder,
             "chapters": len(stored), "chars": chars, "words": words,
             "cover": bool(cover_data), "cover_url": cover_url,
-            "title": row["title"], "author": row["author"],
-            "subjects": row["subjects"], "bookshelves": row["bookshelves"],
+            "title": title, "author": author,
+            "subjects": subjects, "bookshelves": bookshelves,
             "text_bytes": text_bytes,
             "asset_bytes": sum(len(d) for d in files.values()),
             "text_sha256": text["sha256"], "text_url": text["url"],
@@ -1511,7 +1527,12 @@ def run(args) -> dict:
     if args.dry_run:
         samples = []
         for row in queue[:3]:
-            item = build_book(row, interval=args.fetch_interval)
+            try:
+                item = build_book(row, interval=args.fetch_interval)
+            except Exception as error:
+                log(f"book {row.get('id')} dry-run error: {type(error).__name__}: {error}")
+                item = {"id": row.get("id"), "status": "failed",
+                        "error": f"{type(error).__name__}: {error}"}
             samples.append({"id": row["id"], "title": row["title"], "status": item["status"],
                             "chapters": item.get("chapters"), "words": item.get("words"),
                             "chars": item.get("chars"), "cover": item.get("cover"),
@@ -1553,11 +1574,17 @@ def run(args) -> dict:
             else:
                 row = queue[cursor]
                 cursor += 1
-                item = build_book(row, interval=args.fetch_interval)
+                try:
+                    item = build_book(row, interval=args.fetch_interval)
+                except Exception as error:
+                    err = f"{type(error).__name__}: {error}"
+                    log(f"book {row.get('id')} unexpected error ({err}) - skipping")
+                    item = {"id": row["id"], "status": "failed", "error": err}
             if item["status"] == "deadline":
                 break
             if item["status"] != "built":
                 gid = str(item["id"])
+                log(f"book {gid} skipped ({item['status']}): {item.get('error', '')}")
                 previous = index["books"].get(gid, {})
                 attempts = int(previous.get("attempts", 0)) + 1
                 index["books"][gid] = {
@@ -2035,6 +2062,20 @@ def selftest() -> int:
                   got["status"] == "failed" and len(calls) == MAX_ATTEMPTS
                   and fetch_sleeps == [15.0, 30.0, 60.0],
                   f"sleeps={fetch_sleeps} calls={len(calls)}")
+
+            def incomplete_read(req, timeout=None):
+                calls.append(req.full_url)
+                raise http.client.IncompleteRead(b"partial", 100)
+
+            urllib.request.urlopen = incomplete_read
+            fetch_sleeps.clear()
+            calls.clear()
+            got = real_polite("https://www.gutenberg.org/cache/epub/1/pg1.txt.utf8",
+                              limit=1000, interval=0.0, kind="text")
+            check("IncompleteRead is retried and returns failed without crashing",
+                  got["status"] == "failed" and len(calls) == MAX_ATTEMPTS
+                  and "IncompleteRead" in got["error"],
+                  f"got={got}")
             globals()["polite_get"] = lambda url, **k: {
                 "status": "deadline", "error": "run deadline reached"}
             item = build_book({"id": 1, "title": "t"}, interval=0.0)

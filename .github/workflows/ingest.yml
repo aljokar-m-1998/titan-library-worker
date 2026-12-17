@@ -89,10 +89,15 @@ jobs:
           python - <<'PY'
           import os
           from huggingface_hub import HfApi
-          api = HfApi(token=os.environ["HF_TOKEN"])
+          tok = os.environ.get("HF_TOKEN", "").strip()
+          if not tok:
+              raise SystemExit("HF_TOKEN secret is not set")
+          api = HfApi(token=tok)
+          who = api.whoami()
           repo = os.environ["HF_LIBRARY_DATASET_REPO"]
           info = api.repo_info(repo, repo_type="dataset")
           files = api.list_repo_files(repo, repo_type="dataset")
+          print("authenticated as:", who.get("name") or who.get("type") or "ok")
           print("dataset", info.id, "private", info.private, "sha", info.sha)
           print("files:", len(files), "| ledger.json present:", "ledger.json" in files)
           print("mp3 already on the shelf:", sum(f.endswith(".mp3") for f in files))
@@ -164,9 +169,10 @@ jobs:
           problems = []
 
           def public(path):
-              request = urllib.request.Request(base + path, headers=worker.UA)
-              with urllib.request.urlopen(request, timeout=120) as response:
-                  return response.read()
+              data, detail = worker.cdn_fetch(path)
+              if data is None:
+                  raise RuntimeError(f"failed to fetch {path}: {detail}")
+              return data
 
           def want(ok, label, detail=""):
               print(("PASS " if ok else "FAIL ") + label + (f" {detail}" if detail else ""),
